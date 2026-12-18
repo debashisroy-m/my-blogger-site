@@ -60,8 +60,24 @@
   const closeRulesX = document.getElementById('close-rules-x');
   const closeRulesBtn = document.getElementById('close-rules-btn');
 
+  // Firebase Realtime Database config (CDN compat — works on Blogger + GitHub without npm)
+  const firebaseConfig = {
+    apiKey: 'AIzaSyDB159WYIi32kkk1XxhyFFDbQGJx4Ozhh4',
+    authDomain: 'dac-gathering.firebaseapp.com',
+    databaseURL: 'https://dac-gathering-default-rtdb.firebaseio.com',
+    projectId: 'dac-gathering',
+    storageBucket: 'dac-gathering.firebasestorage.app',
+    messagingSenderId: '23084977242',
+    appId: '1:23084977242:web:a4f2cdb8f7c1b635079c63',
+  };
+
+  // Optional: set your deployed Render.com backend URL when hosting on Blogger/GitHub Pages
+  const BACKEND_URL = '';
+
   // Local UI state
   let connectedToServer = false;
+  let firebaseConnected = false;
+  let myPresenceRef = null;
   let chatStatus = 'idle'; // idle | searching | connected | disconnected
   let canReport = false;
   let hasReportedCurrent = false;
@@ -71,14 +87,97 @@
   let isTyping = false;
   let banTimer = null;
   let banExpiresAt = null;
+  let socket = null;
 
-  // Connect to Socket.io backend
-  const socket = io({
-    transports: ['websocket', 'polling'],
-    reconnection: true,
-    reconnectionAttempts: Infinity,
-    reconnectionDelay: 1000,
-  });
+  function renderStats(online, active) {
+    landingOnlineCount.textContent = String(online);
+    landingActiveCount.textContent = String(active);
+    chatOnlineCount.textContent = String(online);
+    chatActiveCount.textContent = String(active);
+    mobileActiveReadout.textContent = `${active} active in chat`;
+  }
+
+  function setPresenceInChat(inChat) {
+    if (myPresenceRef) {
+      myPresenceRef.update({inChat: Boolean(inChat)}).catch(() => {});
+    }
+  }
+
+  function initFirebasePresence() {
+    if (typeof window.firebase === 'undefined' || !window.firebase.database) {
+      return;
+    }
+    try {
+      if (!window.firebase.apps || window.firebase.apps.length === 0) {
+        window.firebase.initializeApp(firebaseConfig);
+      }
+      const db = window.firebase.database();
+      const onlineListRef = db.ref('presence/online');
+      const connectedRef = db.ref('.info/connected');
+
+      const removeOwnPresence = () => {
+        if (myPresenceRef) {
+          myPresenceRef.remove().catch(() => {});
+        }
+      };
+
+      connectedRef.on('value', (snap) => {
+        const isOnline = snap.val() === true;
+        firebaseConnected = isOnline;
+        updateConnectionIndicators(isOnline || connectedToServer);
+
+        if (!isOnline) return;
+
+        if (!myPresenceRef) {
+          myPresenceRef = onlineListRef.push();
+        }
+
+        // Register server-side auto-removal BEFORE writing presence data.
+        myPresenceRef
+          .onDisconnect()
+          .remove()
+          .then(() => {
+            if (!myPresenceRef) return;
+            return myPresenceRef.set({inChat: chatStatus === 'connected'});
+          })
+          .catch(() => {});
+      });
+
+      onlineListRef.on('value', (snap) => {
+        const totalOnline = snap.numChildren();
+        let activeInChat = 0;
+        snap.forEach((child) => {
+          const val = child.val();
+          if (val && val.inChat === true) {
+            activeInChat += 1;
+          }
+        });
+        renderStats(totalOnline, activeInChat);
+      });
+
+      window.addEventListener('pagehide', removeOwnPresence);
+      window.addEventListener('beforeunload', removeOwnPresence);
+    } catch {
+      firebaseConnected = false;
+    }
+  }
+
+  // Safely connect Socket.io backend only when available (same-origin or BACKEND_URL).
+  if (typeof window.io === 'function') {
+    socket = BACKEND_URL
+      ? window.io(BACKEND_URL, {
+          transports: ['websocket', 'polling'],
+          reconnection: true,
+          reconnectionAttempts: Infinity,
+          reconnectionDelay: 1000,
+        })
+      : window.io({
+          transports: ['websocket', 'polling'],
+          reconnection: true,
+          reconnectionAttempts: Infinity,
+          reconnectionDelay: 1000,
+        });
+  }
 
   function formatTime(ts) {
     return new Date(ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
@@ -97,7 +196,6 @@
   }
 
   function updateConnectionIndicators(isOnline) {
-    connectedToServer = isOnline;
     landingConnectionLabel.textContent = isOnline ? 'Live' : 'Connecting…';
 
     landingLiveDot.classList.toggle('offline', !isOnline);
@@ -105,8 +203,8 @@
     landingPulseRing.classList.toggle('hidden', !isOnline);
     chatPulseRing.classList.toggle('hidden', !isOnline);
 
-    nextBtn.disabled = !isOnline;
-    resumeBtn.disabled = !isOnline;
+    nextBtn.disabled = !connectedToServer;
+    resumeBtn.disabled = !connectedToServer;
   }
 
   function updateReportButton() {
@@ -181,6 +279,7 @@
       reportConfirm.classList.add('hidden');
     }
 
+    setPresenceInChat(nextStatus === 'connected');
     updateEmptyState();
     updateReportButton();
   }
@@ -255,7 +354,7 @@
     }
     if (isTyping) {
       isTyping = false;
-      socket.emit('typing', false);
+      if (socket) socket.emit('typing', false);
     }
   }
 
@@ -277,7 +376,7 @@
         banExpiresAt = null;
         banView.classList.add('hidden');
         landingView.classList.remove('hidden');
-        socket.emit('request_stats');
+        if (socket) socket.emit('request_stats');
       }
     };
     tick();
@@ -288,13 +387,13 @@
     clearConversation();
     canReport = false;
     setStatus('searching');
-    socket.emit('start_search');
+    if (socket) socket.emit('start_search');
   }
 
   function stopChat() {
     stopTypingSignal();
     setStatus('idle');
-    socket.emit('stop_chat');
+    if (socket) socket.emit('stop_chat');
   }
 
   // UI event handlers
@@ -326,7 +425,7 @@
 
   confirmReportBtn.addEventListener('click', () => {
     reportConfirm.classList.add('hidden');
-    socket.emit('report_partner');
+    if (socket) socket.emit('report_partner');
   });
 
   messageInput.addEventListener('input', () => {
@@ -348,12 +447,12 @@
 
     if (!isTyping) {
       isTyping = true;
-      socket.emit('typing', true);
+      if (socket) socket.emit('typing', true);
     }
     if (typingTimer !== null) clearTimeout(typingTimer);
     typingTimer = setTimeout(() => {
       isTyping = false;
-      socket.emit('typing', false);
+      if (socket) socket.emit('typing', false);
       typingTimer = null;
     }, 1400);
   });
@@ -372,7 +471,7 @@
 
   messageForm.addEventListener('submit', (event) => {
     event.preventDefault();
-    if (chatStatus !== 'connected') return;
+    if (chatStatus !== 'connected' || !socket) return;
     const text = messageInput.value.trim();
     if (!text) return;
     stopTypingSignal();
@@ -400,94 +499,97 @@
     }
   });
 
-  // Socket.io events
-  socket.on('connect', () => {
-    updateConnectionIndicators(true);
-    socket.emit('request_stats');
-  });
+  // Start Firebase Realtime Database presence counter immediately
+  initFirebasePresence();
 
-  socket.on('disconnect', () => {
-    updateConnectionIndicators(false);
-    typingIndicator.classList.add('hidden');
-  });
+  // Socket.io events (active when backend is connected)
+  if (socket) {
+    socket.on('connect', () => {
+      connectedToServer = true;
+      updateConnectionIndicators(true);
+      socket.emit('request_stats');
+    });
 
-  socket.on('stats', (payload) => {
-    if (!payload) return;
-    const online = Number(payload.online) || 0;
-    const active = Number(payload.activeInChat) || 0;
-    landingOnlineCount.textContent = String(online);
-    landingActiveCount.textContent = String(active);
-    chatOnlineCount.textContent = String(online);
-    chatActiveCount.textContent = String(active);
-    mobileActiveReadout.textContent = `${active} active in chat`;
-  });
+    socket.on('disconnect', () => {
+      connectedToServer = false;
+      updateConnectionIndicators(firebaseConnected);
+      typingIndicator.classList.add('hidden');
+    });
 
-  socket.on('waiting', () => {
-    clearConversation();
-    canReport = false;
-    setStatus('searching');
-  });
+    socket.on('stats', (payload) => {
+      if (!payload || firebaseConnected) return;
+      const online = Number(payload.online) || 0;
+      const active = Number(payload.activeInChat) || 0;
+      renderStats(online, active);
+    });
 
-  socket.on('matched', () => {
-    clearConversation();
-    canReport = true;
-    setStatus('connected');
-    appendNotice('You are connected to a stranger! Say hello.', 'success');
-  });
-
-  socket.on('stopped', () => {
-    typingIndicator.classList.add('hidden');
-    setStatus('idle');
-  });
-
-  socket.on('partner_disconnected', () => {
-    typingIndicator.classList.add('hidden');
-    setStatus('disconnected');
-    appendNotice('Stranger disconnected.', 'danger');
-  });
-
-  socket.on('partner_typing', (flag) => {
-    const show = Boolean(flag) && chatStatus === 'connected';
-    typingIndicator.classList.toggle('hidden', !show);
-    if (show) scrollToBottom();
-  });
-
-  socket.on('message', appendMessage);
-
-  socket.on('rate_limited', (payload) => {
-    appendNotice(
-      (payload && payload.message) ||
-        'You are sending messages too fast. Please wait a moment.',
-      'warning',
-    );
-  });
-
-  socket.on('error_notice', (payload) => {
-    if (payload && payload.message) {
-      appendNotice(payload.message, 'warning');
-    }
-  });
-
-  socket.on('report_result', (payload) => {
-    if (!payload) return;
-    if (payload.status === 'recorded' || payload.status === 'already_reported') {
-      hasReportedCurrent = true;
-      appendNotice(payload.message, payload.status === 'recorded' ? 'success' : 'info');
-    } else if (payload.status === 'banned_partner') {
-      hasReportedCurrent = true;
+    socket.on('waiting', () => {
+      clearConversation();
       canReport = false;
-      appendNotice(payload.message, 'success');
-    } else {
-      appendNotice(payload.message, 'warning');
-    }
-    updateReportButton();
-  });
+      setStatus('searching');
+    });
 
-  socket.on('banned', (payload) => {
-    const expiresAt =
-      payload && typeof payload.expiresAt === 'number'
-        ? payload.expiresAt
-        : Date.now() + 24 * 60 * 60 * 1000;
-    showBanScreen(expiresAt);
-  });
+    socket.on('matched', () => {
+      clearConversation();
+      canReport = true;
+      setStatus('connected');
+      appendNotice('You are connected to a stranger! Say hello.', 'success');
+    });
+
+    socket.on('stopped', () => {
+      typingIndicator.classList.add('hidden');
+      setStatus('idle');
+    });
+
+    socket.on('partner_disconnected', () => {
+      typingIndicator.classList.add('hidden');
+      setStatus('disconnected');
+      appendNotice('Stranger disconnected.', 'danger');
+    });
+
+    socket.on('partner_typing', (flag) => {
+      const show = Boolean(flag) && chatStatus === 'connected';
+      typingIndicator.classList.toggle('hidden', !show);
+      if (show) scrollToBottom();
+    });
+
+    socket.on('message', appendMessage);
+
+    socket.on('rate_limited', (payload) => {
+      appendNotice(
+        (payload && payload.message) ||
+          'You are sending messages too fast. Please wait a moment.',
+        'warning',
+      );
+    });
+
+    socket.on('error_notice', (payload) => {
+      if (payload && payload.message) {
+        appendNotice(payload.message, 'warning');
+      }
+    });
+
+    socket.on('report_result', (payload) => {
+      if (!payload) return;
+      if (payload.status === 'recorded' || payload.status === 'already_reported') {
+        hasReportedCurrent = true;
+        appendNotice(payload.message, payload.status === 'recorded' ? 'success' : 'info');
+      } else if (payload.status === 'banned_partner') {
+        hasReportedCurrent = true;
+        canReport = false;
+        appendNotice(payload.message, 'success');
+      } else {
+        appendNotice(payload.message, 'warning');
+      }
+      updateReportButton();
+    });
+
+    socket.on('banned', (payload) => {
+      const expiresAt =
+        payload && typeof payload.expiresAt === 'number'
+          ? payload.expiresAt
+          : Date.now() + 24 * 60 * 60 * 1000;
+      showBanScreen(expiresAt);
+    });
+  }
 })();
