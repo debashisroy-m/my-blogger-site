@@ -1149,3 +1149,28 @@ button:disabled {
     animation: none !important;
   }
 }
+/* চ্যাট লিস্টের মূল বক্স */
+.chat-messages {
+    position: relative;
+    overflow-y: auto;
+    background-color: #0f172a; /* ডার্ক ব্যাকগ্রাউন্ড (লাইট থিম হলে #f8fafc দাও) */
+    z-index: 1;
+}
+
+/* পেছনে DAC Gathering লোগো জলছাপ */
+.chat-messages::before {
+    content: "";
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 280px;
+    height: 280px;
+    background-image: url('./Gemini_Generated_Image_4c229abaca1602d3.png');
+    background-size: contain;
+    background-repeat: no-repeat;
+    background-position: center;
+    opacity: 0.14; /* হালকা জলছাপের জন্য (বেশি স্পষ্ট চাইলে 0.22 দাও) */
+    pointer-events: none;
+    z-index: -1;
+}
