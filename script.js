@@ -1,7 +1,25 @@
 (() => {
   'use strict';
 
+  // Firebase Realtime Database configuration (zero Render.com / Socket.io / npm required)
+  const firebaseConfig = {
+    apiKey: 'AIzaSyDB159WYIi32kkk1XxhyFFDbQGJx4Ozhh4',
+    authDomain: 'dac-gathering.firebaseapp.com',
+    databaseURL: 'https://dac-gathering-default-rtdb.firebaseio.com',
+    projectId: 'dac-gathering',
+    storageBucket: 'dac-gathering.firebasestorage.app',
+    messagingSenderId: '23084977242',
+    appId: '1:23084977242:web:a4f2cdb8f7c1b635079c63',
+  };
+
   const MAX_MESSAGE_LENGTH = 500;
+  const RATE_LIMIT_WINDOW_MS = 3000;
+  const RATE_LIMIT_MAX_MESSAGES = 5;
+  const RATE_LIMIT_MIN_GAP_MS = 250;
+  const BAN_DURATION_MS = 24 * 60 * 60 * 1000;
+  const REPORTS_REQUIRED_FOR_BAN = 3;
+  const DEVICE_KEY_STORAGE = 'dac_gathering_anon_device';
+  const BAN_EXPIRY_STORAGE = 'dac_gathering_ban_until';
 
   // Views
   const landingView = document.getElementById('landing-view');
@@ -60,123 +78,84 @@
   const closeRulesX = document.getElementById('close-rules-x');
   const closeRulesBtn = document.getElementById('close-rules-btn');
 
-  // Firebase Realtime Database config (CDN compat — works on Blogger + GitHub without npm)
-  const firebaseConfig = {
-    apiKey: 'AIzaSyDB159WYIi32kkk1XxhyFFDbQGJx4Ozhh4',
-    authDomain: 'dac-gathering.firebaseapp.com',
-    databaseURL: 'https://dac-gathering-default-rtdb.firebaseio.com',
-    projectId: 'dac-gathering',
-    storageBucket: 'dac-gathering.firebasestorage.app',
-    messagingSenderId: '23084977242',
-    appId: '1:23084977242:web:a4f2cdb8f7c1b635079c63',
-  };
-
-  // Optional: set your deployed Render.com backend URL when hosting on Blogger/GitHub Pages
-  const BACKEND_URL = '';
-
-  // Local UI state
-  let connectedToServer = false;
+  // Anonymous ephemeral state (never exposes IDs, names, or IPs in the UI)
+  let db = null;
+  let ServerValue = null;
   let firebaseConnected = false;
+  let mySessionId = null;
+  let myDeviceKey = getOrCreateAnonDeviceKey();
   let myPresenceRef = null;
+  let onlineListRef = null;
+  let queueRef = null;
+  let invitesRef = null;
+  let roomsRef = null;
+  let reportsRef = null;
+  let bansRef = null;
+
+  let currentRoomId = null;
+  let currentPartnerId = null;
+  let lastPartnerId = null;
+  let lastPartnerDeviceKey = null;
+  let activeOnlineKeys = new Set();
+
   let chatStatus = 'idle'; // idle | searching | connected | disconnected
+  let isSearchingLock = false;
   let canReport = false;
   let hasReportedCurrent = false;
   let seenMessageIds = new Set();
   let messageCount = 0;
+
   let typingTimer = null;
   let isTyping = false;
+  let rateTimestamps = [];
+  let lastSentAt = 0;
+
   let banTimer = null;
   let banExpiresAt = null;
-  let socket = null;
 
-  function renderStats(online, active) {
-    landingOnlineCount.textContent = String(online);
-    landingActiveCount.textContent = String(active);
-    chatOnlineCount.textContent = String(online);
-    chatActiveCount.textContent = String(active);
-    mobileActiveReadout.textContent = `${active} active in chat`;
-  }
+  // Track active Firebase listeners so cleanup is instant and leak-free
+  let roomListeners = [];
+  let queueAddedListener = null;
+  let inviteListener = null;
+  let myBanListener = null;
 
-  function setPresenceInChat(inChat) {
-    if (myPresenceRef) {
-      myPresenceRef.update({inChat: Boolean(inChat)}).catch(() => {});
-    }
-  }
-
-  function initFirebasePresence() {
-    if (typeof window.firebase === 'undefined' || !window.firebase.database) {
-      return;
-    }
+  function getOrCreateAnonDeviceKey() {
     try {
-      if (!window.firebase.apps || window.firebase.apps.length === 0) {
-        window.firebase.initializeApp(firebaseConfig);
+      let key = localStorage.getItem(DEVICE_KEY_STORAGE);
+      if (!key) {
+        key =
+          'd_' +
+          Math.random().toString(36).slice(2, 12) +
+          Date.now().toString(36);
+        localStorage.setItem(DEVICE_KEY_STORAGE, key);
       }
-      const db = window.firebase.database();
-      const onlineListRef = db.ref('presence/online');
-      const connectedRef = db.ref('.info/connected');
-
-      const removeOwnPresence = () => {
-        if (myPresenceRef) {
-          myPresenceRef.remove().catch(() => {});
-        }
-      };
-
-      connectedRef.on('value', (snap) => {
-        const isOnline = snap.val() === true;
-        firebaseConnected = isOnline;
-        updateConnectionIndicators(isOnline || connectedToServer);
-
-        if (!isOnline) return;
-
-        if (!myPresenceRef) {
-          myPresenceRef = onlineListRef.push();
-        }
-
-        // Register server-side auto-removal BEFORE writing presence data.
-        myPresenceRef
-          .onDisconnect()
-          .remove()
-          .then(() => {
-            if (!myPresenceRef) return;
-            return myPresenceRef.set({inChat: chatStatus === 'connected'});
-          })
-          .catch(() => {});
-      });
-
-      onlineListRef.on('value', (snap) => {
-        const totalOnline = snap.numChildren();
-        let activeInChat = 0;
-        snap.forEach((child) => {
-          const val = child.val();
-          if (val && val.inChat === true) {
-            activeInChat += 1;
-          }
-        });
-        renderStats(totalOnline, activeInChat);
-      });
-
-      window.addEventListener('pagehide', removeOwnPresence);
-      window.addEventListener('beforeunload', removeOwnPresence);
+      return key;
     } catch {
-      firebaseConnected = false;
+      return 'd_' + Math.random().toString(36).slice(2, 12);
     }
   }
 
-  // Safely connect Socket.io backend only when available (same-origin or BACKEND_URL).
-  if (typeof window.io === 'function') {
-    socket = BACKEND_URL
-      ? window.io(BACKEND_URL, {
-          transports: ['websocket', 'polling'],
-          reconnection: true,
-          reconnectionAttempts: Infinity,
-          reconnectionDelay: 1000,
-        })
-      : window.io({
-          transports: ['websocket', 'polling'],
-          reconnection: true,
-          reconnectionAttempts: Infinity,
-          reconnectionDelay: 1000,
-        });
+  function getStoredBanExpiry() {
+    try {
+      const raw = Number(localStorage.getItem(BAN_EXPIRY_STORAGE));
+      if (raw && raw > Date.now()) return raw;
+      if (raw) localStorage.removeItem(BAN_EXPIRY_STORAGE);
+    } catch {
+      // Ignore storage errors
+    }
+    return null;
+  }
+
+  function saveStoredBanExpiry(expiresAt) {
+    try {
+      if (expiresAt && expiresAt > Date.now()) {
+        localStorage.setItem(BAN_EXPIRY_STORAGE, String(expiresAt));
+      } else {
+        localStorage.removeItem(BAN_EXPIRY_STORAGE);
+      }
+    } catch {
+      // Ignore storage errors
+    }
   }
 
   function formatTime(ts) {
@@ -191,11 +170,35 @@
     return `${h}:${m}:${s}`;
   }
 
+  function sanitizePlainText(input) {
+    if (typeof input !== 'string') return '';
+    const cleaned = input
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    if (!cleaned) return '';
+    return cleaned.length > MAX_MESSAGE_LENGTH
+      ? cleaned.slice(0, MAX_MESSAGE_LENGTH)
+      : cleaned;
+  }
+
   function scrollToBottom() {
     chatFeedScroll.scrollTop = chatFeedScroll.scrollHeight;
   }
 
+  function renderStats(online, active) {
+    landingOnlineCount.textContent = String(online);
+    landingActiveCount.textContent = String(active);
+    chatOnlineCount.textContent = String(online);
+    chatActiveCount.textContent = String(active);
+    mobileActiveReadout.textContent = `${active} active in chat`;
+  }
+
   function updateConnectionIndicators(isOnline) {
+    firebaseConnected = isOnline;
     landingConnectionLabel.textContent = isOnline ? 'Live' : 'Connecting…';
 
     landingLiveDot.classList.toggle('offline', !isOnline);
@@ -203,8 +206,11 @@
     landingPulseRing.classList.toggle('hidden', !isOnline);
     chatPulseRing.classList.toggle('hidden', !isOnline);
 
-    nextBtn.disabled = !connectedToServer;
-    resumeBtn.disabled = !connectedToServer;
+    nextBtn.disabled = !isOnline;
+    resumeBtn.disabled = !isOnline;
+    if (agreeCheckbox.checked) {
+      startChatBtn.disabled = false;
+    }
   }
 
   function updateReportButton() {
@@ -235,6 +241,12 @@
       emptyDesc.textContent =
         'No names, no history, no accounts. Start a fresh 1-on-1 anonymous chat anytime.';
       emptyStartBtn.classList.remove('hidden');
+    }
+  }
+
+  function setPresenceInChat(inChat) {
+    if (myPresenceRef) {
+      myPresenceRef.update({inChat: Boolean(inChat)}).catch(() => {});
     }
   }
 
@@ -284,20 +296,6 @@
     updateReportButton();
   }
 
-  function clearConversation() {
-    chatFeed.innerHTML = '';
-    seenMessageIds.clear();
-    messageCount = 0;
-    typingIndicator.classList.add('hidden');
-    hasReportedCurrent = false;
-    reportConfirm.classList.add('hidden');
-    stopTypingSignal();
-    messageInput.value = '';
-    charCounter.classList.add('hidden');
-    updateReportButton();
-    updateEmptyState();
-  }
-
   function appendNotice(text, kind = 'info') {
     const line = document.createElement('div');
     line.className = `notice-line ${kind}`;
@@ -306,13 +304,12 @@
     scrollToBottom();
   }
 
-  function appendMessage(msg) {
-    if (!msg || typeof msg.text !== 'string' || !msg.id) return;
-    if (seenMessageIds.has(msg.id)) return;
-    seenMessageIds.add(msg.id);
+  function appendMessage(id, senderKey, text, timestamp) {
+    if (!id || typeof text !== 'string' || seenMessageIds.has(id)) return;
+    seenMessageIds.add(id);
     messageCount += 1;
 
-    const isYou = msg.sender === 'you';
+    const isYou = senderKey === mySessionId;
     const row = document.createElement('div');
     row.className = `msg-row ${isYou ? 'you' : 'stranger'}`;
 
@@ -325,15 +322,15 @@
 
     const timeEl = document.createElement('span');
     timeEl.className = 'msg-time';
-    timeEl.textContent = formatTime(msg.timestamp || Date.now());
+    timeEl.textContent = formatTime(timestamp || Date.now());
 
     meta.appendChild(senderEl);
     meta.appendChild(timeEl);
 
-    // Safe textContent prevents XSS completely.
+    // Safe textContent rendering prevents XSS completely.
     const bubble = document.createElement('div');
     bubble.className = 'msg-bubble';
-    bubble.textContent = msg.text;
+    bubble.textContent = text;
 
     row.appendChild(meta);
     row.appendChild(bubble);
@@ -354,12 +351,367 @@
     }
     if (isTyping) {
       isTyping = false;
-      if (socket) socket.emit('typing', false);
+      if (currentRoomId && mySessionId && roomsRef) {
+        roomsRef
+          .child(currentRoomId)
+          .child('typing')
+          .child(mySessionId)
+          .set(false)
+          .catch(() => {});
+      }
     }
+  }
+
+  function clearConversation() {
+    chatFeed.innerHTML = '';
+    seenMessageIds.clear();
+    messageCount = 0;
+    typingIndicator.classList.add('hidden');
+    hasReportedCurrent = false;
+    reportConfirm.classList.add('hidden');
+    stopTypingSignal();
+    messageInput.value = '';
+    charCounter.classList.add('hidden');
+    updateReportButton();
+    updateEmptyState();
+  }
+
+  function detachRoomListeners() {
+    for (const item of roomListeners) {
+      item.ref.off(item.event, item.cb);
+    }
+    roomListeners = [];
+  }
+
+  function detachQueueAndInviteListeners() {
+    if (queueAddedListener && queueRef) {
+      queueRef.off('child_added', queueAddedListener);
+      queueAddedListener = null;
+    }
+    if (inviteListener && invitesRef && mySessionId) {
+      invitesRef.child(mySessionId).off('value', inviteListener);
+      inviteListener = null;
+    }
+  }
+
+  function removeFromQueue() {
+    if (queueRef && mySessionId) {
+      queueRef.child(mySessionId).remove().catch(() => {});
+    }
+  }
+
+  function leaveCurrentRoom(markClosed) {
+    stopTypingSignal();
+    detachRoomListeners();
+
+    const roomId = currentRoomId;
+    if (!roomId || !roomsRef) {
+      currentRoomId = null;
+      currentPartnerId = null;
+      return;
+    }
+
+    const roomRef = roomsRef.child(roomId);
+    if (mySessionId) {
+      roomRef.child('typing').child(mySessionId).remove().catch(() => {});
+      roomRef.child('participants').child(mySessionId).remove().catch(() => {});
+      try {
+        roomRef.child('typing').child(mySessionId).onDisconnect().cancel();
+        roomRef.child('participants').child(mySessionId).onDisconnect().cancel();
+        roomRef.child('status').onDisconnect().cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+    }
+
+    if (markClosed) {
+      // Wipe messages immediately so chats remain strictly ephemeral.
+      roomRef.child('messages').remove().catch(() => {});
+      roomRef.child('status').set('closed').catch(() => {});
+      setTimeout(() => {
+        roomRef.remove().catch(() => {});
+      }, 2500);
+    }
+
+    if (currentPartnerId) {
+      lastPartnerId = currentPartnerId;
+    }
+    currentRoomId = null;
+    currentPartnerId = null;
+    setPresenceInChat(false);
+  }
+
+  function handlePartnerLeft() {
+    if (chatStatus !== 'connected') return;
+    typingIndicator.classList.add('hidden');
+    leaveCurrentRoom(false);
+    setStatus('disconnected');
+    appendNotice('Stranger disconnected.', 'danger');
+  }
+
+  function enterRoom(roomId, partnerId, partnerDeviceKey) {
+    if (!roomsRef || !mySessionId) return;
+
+    isSearchingLock = false;
+    detachQueueAndInviteListeners();
+    removeFromQueue();
+    if (invitesRef) {
+      invitesRef.child(mySessionId).remove().catch(() => {});
+    }
+
+    currentRoomId = roomId;
+    currentPartnerId = partnerId || null;
+    lastPartnerId = partnerId || lastPartnerId;
+    lastPartnerDeviceKey = partnerDeviceKey || null;
+
+    clearConversation();
+    canReport = true;
+    hasReportedCurrent = false;
+    setStatus('connected');
+    appendNotice('You are connected to a stranger! Say hello.', 'success');
+
+    const roomRef = roomsRef.child(roomId);
+    const myPartRef = roomRef.child('participants').child(mySessionId);
+    const myTypingRef = roomRef.child('typing').child(mySessionId);
+    const statusRef = roomRef.child('status');
+
+    // Register auto-cleanup if this user abruptly closes the tab / loses internet.
+    myPartRef.onDisconnect().remove().catch(() => {});
+    myTypingRef.onDisconnect().remove().catch(() => {});
+    statusRef.onDisconnect().set('closed').catch(() => {});
+
+    myPartRef.set(myDeviceKey).catch(() => {});
+
+    // Listen to room messages
+    const messagesRef = roomRef.child('messages');
+    const onMessageAdded = (snap) => {
+      const val = snap.val();
+      if (!val || typeof val.text !== 'string') return;
+      appendMessage(snap.key, val.sender, val.text, val.ts);
+    };
+    messagesRef.on('child_added', onMessageAdded);
+    roomListeners.push({ref: messagesRef, event: 'child_added', cb: onMessageAdded});
+
+    // Listen to stranger typing indicator
+    const typingRef = roomRef.child('typing');
+    const onTypingChange = (snap) => {
+      if (chatStatus !== 'connected') {
+        typingIndicator.classList.add('hidden');
+        return;
+      }
+      let strangerTyping = false;
+      snap.forEach((child) => {
+        if (child.key !== mySessionId && child.val() === true) {
+          strangerTyping = true;
+        }
+      });
+      typingIndicator.classList.toggle('hidden', !strangerTyping);
+      if (strangerTyping) scrollToBottom();
+    };
+    typingRef.on('value', onTypingChange);
+    roomListeners.push({ref: typingRef, event: 'value', cb: onTypingChange});
+
+    // Listen to room status close
+    const onStatusChange = (snap) => {
+      if (snap.val() === 'closed' && currentRoomId === roomId) {
+        roomRef.child('messages').remove().catch(() => {});
+        handlePartnerLeft();
+      }
+    };
+    statusRef.on('value', onStatusChange);
+    roomListeners.push({ref: statusRef, event: 'value', cb: onStatusChange});
+
+    // Also track participants so if partner's device drops unexpectedly we disconnect cleanly
+    let sawPartner = false;
+    const participantsRef = roomRef.child('participants');
+    const onParticipantsChange = (snap) => {
+      if (currentRoomId !== roomId) return;
+      let otherExists = false;
+      snap.forEach((child) => {
+        if (child.key !== mySessionId) {
+          otherExists = true;
+          currentPartnerId = child.key;
+          lastPartnerId = child.key;
+          if (typeof child.val() === 'string') {
+            lastPartnerDeviceKey = child.val();
+          }
+        }
+      });
+      if (otherExists) {
+        sawPartner = true;
+      } else if (sawPartner && chatStatus === 'connected') {
+        handlePartnerLeft();
+      }
+    };
+    participantsRef.on('value', onParticipantsChange);
+    roomListeners.push({ref: participantsRef, event: 'value', cb: onParticipantsChange});
+  }
+
+  async function tryClaimCandidate(candidateId) {
+    if (!queueRef || !roomsRef || !invitesRef || !mySessionId) return false;
+    if (candidateId === mySessionId || currentRoomId) return false;
+
+    const candidateQueueRef = queueRef.child(candidateId);
+    let claimedData = null;
+
+    try {
+      const result = await candidateQueueRef.transaction((currentData) => {
+        if (!currentData) return; // Already matched by someone else
+        claimedData = currentData;
+        return null; // Atomically pop from queue
+      });
+      if (!result.committed || !claimedData) return false;
+    } catch {
+      return false;
+    }
+
+    // Create private ephemeral room & invite candidate
+    const newRoomRef = roomsRef.push();
+    const roomId = newRoomRef.key;
+    const partnerDeviceKey =
+      claimedData && typeof claimedData.deviceKey === 'string'
+        ? claimedData.deviceKey
+        : null;
+
+    try {
+      await newRoomRef.set({
+        status: 'open',
+        createdAt: ServerValue.TIMESTAMP,
+        participants: {
+          [mySessionId]: myDeviceKey,
+          [candidateId]: partnerDeviceKey || true,
+        },
+      });
+      await invitesRef.child(candidateId).set({
+        roomId,
+        partnerId: mySessionId,
+        partnerDeviceKey: myDeviceKey,
+        ts: ServerValue.TIMESTAMP,
+      });
+      invitesRef.child(candidateId).onDisconnect().remove().catch(() => {});
+      enterRoom(roomId, candidateId, partnerDeviceKey);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function findPartnerAndMatch() {
+    if (!firebaseConnected || !queueRef || !mySessionId || isSearchingLock) return;
+    if (banExpiresAt && banExpiresAt > Date.now()) {
+      showBanScreen(banExpiresAt);
+      return;
+    }
+
+    isSearchingLock = true;
+
+    try {
+      const snap = await queueRef.once('value');
+      const candidates = [];
+      snap.forEach((child) => {
+        const key = child.key;
+        if (!key || key === mySessionId) return;
+        const val = child.val() || {};
+        // Skip stale queue entries whose session is no longer in presence/online
+        if (activeOnlineKeys.size > 0 && !activeOnlineKeys.has(key)) {
+          queueRef.child(key).remove().catch(() => {});
+          return;
+        }
+        candidates.push({
+          id: key,
+          ts: Number(val.ts) || 0,
+        });
+      });
+
+      // Oldest waiting student first; prefer someone other than the partner we just skipped
+      candidates.sort((a, b) => a.ts - b.ts);
+      const preferred = candidates.filter((c) => c.id !== lastPartnerId);
+      const ordered = preferred.length > 0 ? preferred.concat(candidates.filter((c) => c.id === lastPartnerId)) : candidates;
+
+      for (const candidate of ordered) {
+        if (chatStatus !== 'searching' || currentRoomId) {
+          isSearchingLock = false;
+          return;
+        }
+        const matched = await tryClaimCandidate(candidate.id);
+        if (matched) return;
+      }
+
+      // No partner waiting yet — enqueue self and wait for an invite or new arrival
+      if (chatStatus !== 'searching' || currentRoomId) {
+        isSearchingLock = false;
+        return;
+      }
+
+      const myQueueRef = queueRef.child(mySessionId);
+      myQueueRef.onDisconnect().remove().catch(() => {});
+      await myQueueRef.set({
+        ts: ServerValue.TIMESTAMP,
+        deviceKey: myDeviceKey,
+      });
+
+      // Listen for incoming match invite
+      const myInviteRef = invitesRef.child(mySessionId);
+      myInviteRef.onDisconnect().remove().catch(() => {});
+      inviteListener = (inviteSnap) => {
+        const invite = inviteSnap.val();
+        if (invite && invite.roomId && !currentRoomId && chatStatus === 'searching') {
+          enterRoom(invite.roomId, invite.partnerId, invite.partnerDeviceKey);
+        }
+      };
+      myInviteRef.on('value', inviteListener);
+
+      // Deterministic tie-breaker if another student enters the queue simultaneously
+      queueAddedListener = (newSnap) => {
+        const otherId = newSnap.key;
+        if (!otherId || otherId === mySessionId) return;
+        if (chatStatus !== 'searching' || currentRoomId) return;
+        if (mySessionId > otherId) {
+          tryClaimCandidate(otherId);
+        }
+      };
+      queueRef.on('child_added', queueAddedListener);
+    } catch {
+      appendNotice('Connection issue while searching. Please press Next.', 'warning');
+    } finally {
+      isSearchingLock = false;
+    }
+  }
+
+  function startSearching() {
+    if (banExpiresAt && banExpiresAt > Date.now()) {
+      showBanScreen(banExpiresAt);
+      return;
+    }
+    detachQueueAndInviteListeners();
+    removeFromQueue();
+    leaveCurrentRoom(true);
+    clearConversation();
+    canReport = false;
+    lastPartnerDeviceKey = null;
+    setStatus('searching');
+
+    if (firebaseConnected) {
+      findPartnerAndMatch();
+    } else {
+      appendNotice('Connecting to Firebase Realtime Database…', 'info');
+    }
+  }
+
+  function stopChat() {
+    isSearchingLock = false;
+    detachQueueAndInviteListeners();
+    removeFromQueue();
+    leaveCurrentRoom(true);
+    setStatus('idle');
   }
 
   function showBanScreen(expiresAt) {
     banExpiresAt = expiresAt;
+    saveStoredBanExpiry(expiresAt);
+    detachQueueAndInviteListeners();
+    removeFromQueue();
+    leaveCurrentRoom(true);
     clearConversation();
     landingView.classList.add('hidden');
     chatView.classList.add('hidden');
@@ -374,26 +726,151 @@
         clearInterval(banTimer);
         banTimer = null;
         banExpiresAt = null;
+        saveStoredBanExpiry(null);
         banView.classList.add('hidden');
         landingView.classList.remove('hidden');
-        if (socket) socket.emit('request_stats');
       }
     };
     tick();
     banTimer = setInterval(tick, 1000);
   }
 
-  function startSearching() {
-    clearConversation();
-    canReport = false;
-    setStatus('searching');
-    if (socket) socket.emit('start_search');
+  async function reportCurrentPartner() {
+    const targetKey = lastPartnerDeviceKey || currentPartnerId || lastPartnerId;
+    if (!reportsRef || !bansRef || !targetKey || hasReportedCurrent) return;
+
+    hasReportedCurrent = true;
+    updateReportButton();
+
+    try {
+      const targetReportsRef = reportsRef.child(targetKey);
+      await targetReportsRef.child(myDeviceKey).set(true);
+      const snap = await targetReportsRef.once('value');
+      const uniqueCount = snap.numChildren();
+
+      if (uniqueCount >= REPORTS_REQUIRED_FOR_BAN) {
+        const expiresAt = Date.now() + BAN_DURATION_MS;
+        await bansRef.child(targetKey).set(expiresAt);
+        targetReportsRef.remove().catch(() => {});
+        canReport = false;
+        updateReportButton();
+        appendNotice(
+          'Report submitted. This user reached 3 reports and has been banned for 24 hours.',
+          'success',
+        );
+        if (currentRoomId) {
+          leaveCurrentRoom(true);
+          setStatus('disconnected');
+        }
+      } else {
+        appendNotice(
+          'Report submitted anonymously. Thank you for helping keep the campus chat safe.',
+          'success',
+        );
+      }
+    } catch {
+      appendNotice('Report submitted anonymously.', 'info');
+    }
   }
 
-  function stopChat() {
-    stopTypingSignal();
-    setStatus('idle');
-    if (socket) socket.emit('stop_chat');
+  function initFirebase() {
+    if (typeof window.firebase === 'undefined' || !window.firebase.database) {
+      updateConnectionIndicators(false);
+      return;
+    }
+
+    try {
+      if (!window.firebase.apps || window.firebase.apps.length === 0) {
+        window.firebase.initializeApp(firebaseConfig);
+      }
+      db = window.firebase.database();
+      ServerValue = window.firebase.database.ServerValue;
+
+      onlineListRef = db.ref('presence/online');
+      queueRef = db.ref('queue');
+      invitesRef = db.ref('invites');
+      roomsRef = db.ref('rooms');
+      reportsRef = db.ref('reports');
+      bansRef = db.ref('bans');
+
+      const connectedRef = db.ref('.info/connected');
+
+      // Listen for 24-hour ban targeting this anonymous device key
+      const myBanRef = bansRef.child(myDeviceKey);
+      myBanListener = (snap) => {
+        const exp = Number(snap.val());
+        if (exp && exp > Date.now()) {
+          showBanScreen(exp);
+        }
+      };
+      myBanRef.on('value', myBanListener);
+
+      const handlePageExit = () => {
+        stopTypingSignal();
+        removeFromQueue();
+        if (currentRoomId && roomsRef) {
+          roomsRef.child(currentRoomId).child('status').set('closed').catch(() => {});
+          roomsRef.child(currentRoomId).child('messages').remove().catch(() => {});
+          if (mySessionId) {
+            roomsRef.child(currentRoomId).child('participants').child(mySessionId).remove().catch(() => {});
+          }
+        }
+        if (invitesRef && mySessionId) {
+          invitesRef.child(mySessionId).remove().catch(() => {});
+        }
+        if (myPresenceRef) {
+          myPresenceRef.remove().catch(() => {});
+        }
+      };
+
+      connectedRef.on('value', (snap) => {
+        const isOnline = snap.val() === true;
+        updateConnectionIndicators(isOnline);
+
+        if (!isOnline) return;
+
+        if (!myPresenceRef) {
+          myPresenceRef = onlineListRef.push();
+          mySessionId = myPresenceRef.key;
+        }
+
+        // Register server-side auto-removal BEFORE writing presence data.
+        myPresenceRef
+          .onDisconnect()
+          .remove()
+          .then(() => {
+            if (!myPresenceRef) return;
+            return myPresenceRef.set({inChat: chatStatus === 'connected'});
+          })
+          .then(() => {
+            // If user pressed Start while still connecting, kick off search now.
+            if (chatStatus === 'searching' && !currentRoomId && !isSearchingLock) {
+              findPartnerAndMatch();
+            }
+          })
+          .catch(() => {});
+      });
+
+      // Live real-time Online Now & Active in Chat counters across all devices
+      onlineListRef.on('value', (snap) => {
+        const nextKeys = new Set();
+        let activeInChat = 0;
+        snap.forEach((child) => {
+          if (child.key) nextKeys.add(child.key);
+          const val = child.val();
+          if (val && val.inChat === true) {
+            activeInChat += 1;
+          }
+        });
+        activeOnlineKeys = nextKeys;
+        renderStats(snap.numChildren(), activeInChat);
+      });
+
+      window.addEventListener('pagehide', handlePageExit);
+      window.addEventListener('beforeunload', handlePageExit);
+    } catch {
+      updateConnectionIndicators(false);
+    }
   }
 
   // UI event handlers
@@ -403,6 +880,10 @@
 
   startChatBtn.addEventListener('click', () => {
     if (!agreeCheckbox.checked) return;
+    if (banExpiresAt && banExpiresAt > Date.now()) {
+      showBanScreen(banExpiresAt);
+      return;
+    }
     landingView.classList.add('hidden');
     chatView.classList.remove('hidden');
     startSearching();
@@ -425,7 +906,7 @@
 
   confirmReportBtn.addEventListener('click', () => {
     reportConfirm.classList.add('hidden');
-    if (socket) socket.emit('report_partner');
+    reportCurrentPartner();
   });
 
   messageInput.addEventListener('input', () => {
@@ -439,7 +920,7 @@
       charCounter.classList.add('hidden');
     }
 
-    if (chatStatus !== 'connected') return;
+    if (chatStatus !== 'connected' || !currentRoomId || !mySessionId || !roomsRef) return;
     if (val.trim().length === 0) {
       stopTypingSignal();
       return;
@@ -447,12 +928,24 @@
 
     if (!isTyping) {
       isTyping = true;
-      if (socket) socket.emit('typing', true);
+      roomsRef
+        .child(currentRoomId)
+        .child('typing')
+        .child(mySessionId)
+        .set(true)
+        .catch(() => {});
     }
     if (typingTimer !== null) clearTimeout(typingTimer);
     typingTimer = setTimeout(() => {
       isTyping = false;
-      if (socket) socket.emit('typing', false);
+      if (currentRoomId && mySessionId && roomsRef) {
+        roomsRef
+          .child(currentRoomId)
+          .child('typing')
+          .child(mySessionId)
+          .set(false)
+          .catch(() => {});
+      }
       typingTimer = null;
     }, 1400);
   });
@@ -471,15 +964,38 @@
 
   messageForm.addEventListener('submit', (event) => {
     event.preventDefault();
-    if (chatStatus !== 'connected' || !socket) return;
-    const text = messageInput.value.trim();
+    if (chatStatus !== 'connected' || !currentRoomId || !mySessionId || !roomsRef) return;
+
+    const now = Date.now();
+    rateTimestamps = rateTimestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+    if (now - lastSentAt < RATE_LIMIT_MIN_GAP_MS || rateTimestamps.length >= RATE_LIMIT_MAX_MESSAGES) {
+      appendNotice('You are sending messages too fast. Please wait a moment.', 'warning');
+      return;
+    }
+
+    const text = sanitizePlainText(messageInput.value);
     if (!text) return;
+
+    lastSentAt = now;
+    rateTimestamps.push(now);
     stopTypingSignal();
-    socket.emit('send_message', text);
+
     messageInput.value = '';
     charCounter.classList.add('hidden');
     sendBtn.disabled = true;
     messageInput.focus();
+
+    roomsRef
+      .child(currentRoomId)
+      .child('messages')
+      .push({
+        sender: mySessionId,
+        text,
+        ts: ServerValue.TIMESTAMP,
+      })
+      .catch(() => {
+        appendNotice('Message failed to send. Please check your connection.', 'warning');
+      });
   });
 
   // Rules modal handlers
@@ -499,97 +1015,12 @@
     }
   });
 
-  // Start Firebase Realtime Database presence counter immediately
-  initFirebasePresence();
-
-  // Socket.io events (active when backend is connected)
-  if (socket) {
-    socket.on('connect', () => {
-      connectedToServer = true;
-      updateConnectionIndicators(true);
-      socket.emit('request_stats');
-    });
-
-    socket.on('disconnect', () => {
-      connectedToServer = false;
-      updateConnectionIndicators(firebaseConnected);
-      typingIndicator.classList.add('hidden');
-    });
-
-    socket.on('stats', (payload) => {
-      if (!payload || firebaseConnected) return;
-      const online = Number(payload.online) || 0;
-      const active = Number(payload.activeInChat) || 0;
-      renderStats(online, active);
-    });
-
-    socket.on('waiting', () => {
-      clearConversation();
-      canReport = false;
-      setStatus('searching');
-    });
-
-    socket.on('matched', () => {
-      clearConversation();
-      canReport = true;
-      setStatus('connected');
-      appendNotice('You are connected to a stranger! Say hello.', 'success');
-    });
-
-    socket.on('stopped', () => {
-      typingIndicator.classList.add('hidden');
-      setStatus('idle');
-    });
-
-    socket.on('partner_disconnected', () => {
-      typingIndicator.classList.add('hidden');
-      setStatus('disconnected');
-      appendNotice('Stranger disconnected.', 'danger');
-    });
-
-    socket.on('partner_typing', (flag) => {
-      const show = Boolean(flag) && chatStatus === 'connected';
-      typingIndicator.classList.toggle('hidden', !show);
-      if (show) scrollToBottom();
-    });
-
-    socket.on('message', appendMessage);
-
-    socket.on('rate_limited', (payload) => {
-      appendNotice(
-        (payload && payload.message) ||
-          'You are sending messages too fast. Please wait a moment.',
-        'warning',
-      );
-    });
-
-    socket.on('error_notice', (payload) => {
-      if (payload && payload.message) {
-        appendNotice(payload.message, 'warning');
-      }
-    });
-
-    socket.on('report_result', (payload) => {
-      if (!payload) return;
-      if (payload.status === 'recorded' || payload.status === 'already_reported') {
-        hasReportedCurrent = true;
-        appendNotice(payload.message, payload.status === 'recorded' ? 'success' : 'info');
-      } else if (payload.status === 'banned_partner') {
-        hasReportedCurrent = true;
-        canReport = false;
-        appendNotice(payload.message, 'success');
-      } else {
-        appendNotice(payload.message, 'warning');
-      }
-      updateReportButton();
-    });
-
-    socket.on('banned', (payload) => {
-      const expiresAt =
-        payload && typeof payload.expiresAt === 'number'
-          ? payload.expiresAt
-          : Date.now() + 24 * 60 * 60 * 1000;
-      showBanScreen(expiresAt);
-    });
+  // Restore active 24-hour ban immediately if present
+  const storedBan = getStoredBanExpiry();
+  if (storedBan) {
+    showBanScreen(storedBan);
   }
+
+  // Boot Firebase Realtime Database (no Socket.io / Render.com required)
+  initFirebase();
 })();
