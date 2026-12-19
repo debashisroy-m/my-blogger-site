@@ -1024,3 +1024,84 @@
   // Boot Firebase Realtime Database (no Socket.io / Render.com required)
   initFirebase();
 })();
+/* =========================================
+   DAC Gathering: Truth/Dare & Mutual Reveal
+   ========================================= */
+(function () {
+  const todBtn = document.getElementById('tod-btn');
+  const revealBtn = document.getElementById('reveal-btn');
+  const revealModal = document.getElementById('reveal-modal');
+  const closeRevealX = document.getElementById('close-reveal-x');
+  const cancelRevealBtn = document.getElementById('cancel-reveal-btn');
+  const submitRevealBtn = document.getElementById('submit-reveal-btn');
+  const revealInput = document.getElementById('reveal-input');
+
+  const todPrompts = [
+    { type: 'Truth', text: 'ক্যাম্পাসের সবচেয়ে বড় ক্রাশ কে?' },
+    { type: 'Truth', text: 'পরীক্ষার হলে নকল করতে গিয়ে কখনো ধরা পড়েছ?' },
+    { type: 'Truth', text: 'শেষ কাকে মিথ্যা কথা বলেছ এবং কেন?' },
+    { type: 'Truth', text: 'কলেজের সবচেয়ে বোরিং ক্লাস কোনটা মনে হয়?' },
+    { type: 'Dare', text: 'তোমার প্রিয় একটি গানের ২ লাইন লিখে পাঠাও!' },
+    { type: 'Dare', text: 'এখনই অপরপাশের মানুষটার জন্য একটা সুন্দর কমপ্লিমেন্ট দাও।' },
+    { type: 'Would You Rather', text: 'সারা জীবন চা নাকি কফি — কোনটা বেছে নেবে?' },
+    { type: 'Would You Rather', text: 'পরীক্ষায় ১ নম্বর কম পেয়ে পাস করা নাকি বন্ধুসহ ফেল করা?' }
+  ];
+
+  // ১. Truth / Dare বাটনে ক্লিক করলে মেসেজ পাঠানো
+  if (todBtn) {
+    todBtn.addEventListener('click', function () {
+      const msgInput = document.getElementById('message-input');
+      const msgForm = document.getElementById('message-form');
+      if (!msgInput || !msgForm || msgInput.disabled) {
+        alert('আগে একজন স্ট্রেঞ্জারের সাথে চ্যাটে কানেক্ট হও!');
+        return;
+      }
+      const item = todPrompts[Math.floor(Math.random() * todPrompts.length)];
+      msgInput.value = `🎲 [${item.type}] ${item.text}`;
+      msgForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+  }
+
+  // ২. Mutual Reveal মডাল ওপেন/ক্লোজ করা
+  if (revealBtn) {
+    revealBtn.addEventListener('click', function () {
+      const msgInput = document.getElementById('message-input');
+      if (!msgInput || msgInput.disabled) {
+        alert('আগে একজন স্ট্রেঞ্জারের সাথে চ্যাটে কানেক্ট হও!');
+        return;
+      }
+      if (revealModal) {
+        revealModal.classList.remove('hidden');
+        if (revealInput) revealInput.focus();
+      } else {
+        const info = prompt('তোমার নাম বা FB / Insta লিংক লেখো:');
+        if (info && info.trim()) {
+          msgInput.value = `🤝 [Identity Reveal] আমার পরিচয়: ${info.trim()}`;
+          document.getElementById('message-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        }
+      }
+    });
+  }
+
+  const closeReveal = () => {
+    if (revealModal) revealModal.classList.add('hidden');
+  };
+  if (closeRevealX) closeRevealX.addEventListener('click', closeReveal);
+  if (cancelRevealBtn) cancelRevealBtn.addEventListener('click', closeReveal);
+
+  // ৩. Confirm & Share বাটনে ক্লিক করলে
+  if (submitRevealBtn) {
+    submitRevealBtn.addEventListener('click', function () {
+      const info = revealInput ? revealInput.value.trim() : '';
+      if (!info) return;
+      const msgInput = document.getElementById('message-input');
+      const msgForm = document.getElementById('message-form');
+      if (msgInput && msgForm && !msgInput.disabled) {
+        msgInput.value = `🤝 [Identity Reveal] আমার পরিচয়: ${info}`;
+        msgForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      }
+      if (revealInput) revealInput.value = '';
+      closeReveal();
+    });
+  }
+})();
